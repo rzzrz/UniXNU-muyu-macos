@@ -277,7 +277,7 @@ def assemble_c(source, va, workdir, symbols, trace_frames=0):
     # Optional: the board's panic shadow and its length word, so a heartbeat thread can print the
     # message after the panic screen has parked the panicking CPU.
     shadow = symbols.get('_uke_panic_shadow')
-    if shadow is not None and any(base <= shadow and shadow + 1024 <= base + size for base, size, _, _ in SEGMENTS):
+    if shadow is not None and any(base <= shadow and shadow + 4096 <= base + size for base, size, _, _ in SEGMENTS):
         definitions.append(f'-DPANIC_SHADOW={shadow:#x}UL')
         length = symbols.get('_uke_panic_shadow_len')
         if length is not None and length % 4 == 0 and any(base <= length and length + 4 <= base + size for base, size, _, _ in SEGMENTS):

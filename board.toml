@@ -154,8 +154,8 @@ firmware_zap = ["gen71100_zap.mbn", "gen71500_zap.mbn"]
 firmware_source = "extracted from muyu /vendor/firmware (fw/gpu-firmware)"
 
 [gpu.firmware_pins."gen71100_sqe.fw"]
-bytes = 66036
-sha256 = "b6df660d109504dbea5a266910b037a33d893a11c6de52f524a5fd112008c401"
+bytes = 67348
+sha256 = "eee95622aa1e487e96de55469a65c5642ce9b8c724f9da768c79fe54df760eff"
 
 [gpu.firmware_pins."gen71100_gmu.bin"]
 bytes = 80680
@@ -163,7 +163,7 @@ sha256 = "435c7bac9a328b8a100df930b84b65b4d579e42be44785d0e60e3729291bb864"
 
 [gpu.firmware_pins."gen71100_zap.mbn"]
 bytes = 12088
-sha256 = "463ba9b7d2e3f03ac0e6fa6358bf9c886c689b43af14face6a734bf289439fb4"
+sha256 = "759988036b01b6474802b995c5d0815ff6741d079771e10d17711e3c76e303b3"
 
 # Reserved: the ADT needs a matching gmu-memory node and the UEFI memory map a matching
 # "GMU Pool" entry (uke: 0xC8000000 / 32 MiB). Both are still to be added on this board.
@@ -826,27 +826,58 @@ source = "device:dts/muyu.dts"
 
 # Experimental console only. Inherit macOS prelink, root UUIDs and volume list.
 [package.defconfig]
-"macos-27.3-26C5035r" = "muyu-macos_defconfig"
+"macos-27.3-26C5035r" = "muyu-macos-root_defconfig"
 
 [os_overrides."macos-27.3-26C5035r"]
-remove = ["kernel.embedded_components", "gpu", "video", "bootimg"]
+remove = ["kernel.embedded_components.QcomIris", "gpu", "video", "bootimg.kernel_tail_probe", "bootimg.dtb_node"]
+
+[os_overrides."macos-27.3-26C5035r".device_tree]
+source = "device:dts/muyu-macos.dts"
+
+# The unixnu partition of the 96 GiB plan (muyu-macos/MACOS.md).
+[os_overrides."macos-27.3-26C5035r".userdata]
+first_lba = 36783872
+last_lba = 61949695
+lba_bytes = 4096
 
 [os_overrides."macos-27.3-26C5035r".components]
-include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot", "GopFramebuffer"]
+include = ["ArmDTPlatform", "ArmCpu", "VirtioMmioBlock", "VerifiedRoot", "ShengUfs", "RamBlock", "XnuPrelink", "DarwinBoot", "GopFramebuffer", "SoftwareAES",
+           "Adreno740", "AdrenoMetal", "AdrenoFirmware", "AdrenoPM4", "ArmSmmu4K", "QcomGeniSpi", "ShengNovatekTouch"]
 
 [os_overrides."macos-27.3-26C5035r".kernel]
 # First pass builds the reference kernel without iPadOS driver archives.
-archives = []
+archives = ["build-corecrypto-14.py", "build-corecrypto-14.py --namespace", "build-libpthread-kernel.py", "component:ArmDTPlatform", "component:ArmCpu", "component:ShengUfs", "component:RamBlock", "build-sheng-source-storage.py --device kits/muyu/macos", "prepare-muyu-gmu.py", "component:Adreno740", "build-adreno740-kits.py", "build-adreno740-accelerator.py", "build-muyu-macos-display.py"]
 patch_series = ["arch:patches/xnu/series", "soc:patches/xnu-12377/series", "os:patches/xnu/series", "device:patches/xnu-27/series-macos"]
-defconfig = "muyu-macos_defconfig"
+defconfig = "muyu-macos-root_defconfig"
 config_fragments = ["arch:configs/common.config", "os:configs/macos.config"]
+
+[os_overrides."macos-27.3-26C5035r".kernel.embedded_components]
+GopFramebuffer = "build-muyu-macos-display.py"
+SoftwareAES = "build-muyu-macos-display.py"
 
 [os_overrides."macos-27.3-26C5035r".payload]
 title = "muyu macOS 27.3 console"
-kernel_args = ["debug=0x14e", "vc-text=1", "exec-log=1",
-               "sheng-smp=0", "armcpu-spi-ipi=0", "msgbuf=4194304"]
+dram_size = "0xa80000000"            # both DRAM banks, as in dts/muyu-macos.dts
+kernel_args = ["debug=0x14e", "vc-text=1",
+               "smp=1", "armcpu-spi-ipi=1", "msgbuf=4194304",
+               # 4 KiB pages: the __PRELINK_TEXT lockdown spans the hinted kernel __TEXT (seen on P03).
+               "use_contiguous_hint=0",
+               # DEVELOPMENT checks with the iPhone limits: 500 us with interrupts masked is a panic (seen on P28). macOS allows 35 ms.
+               "interrupt-masked-debug-mode=0", "sched_preemption_disable_debug_mode=0", "kt_fixed_zones=120", "-no_slto_panic",
+               # Root from unixnu. A Data disk over 2 GiB has no RAM-only mode, so its writes go to the store at the end
+               # of unixnu. data-reset=1 starts it over.
+               "muyu-source-storage=1", "native-ufs-smmu-takeover=1", "native-ufs-root=1", "muyu-root-partition=unixnu",
+               "apfs-boot-shim=1", "data-persist=2",
+               "log=1",   # the kernel log, in the last 32 MiB of unixnu; a test image adds autoreset=<seconds> (MuyuLog.c)
+               # Display on the UEFI framebuffer, frames are copied to it by the CPU.
+               "offline-mobile-graphics-load=1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-unit-scale=2",
+               "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-phase=4",
+               "offline-legacy-cpu-present=1", "fb-half=2", "vsync=60",
+               # Adreno 735: power, firmware and rings, the Metal plugin of the GPU addon, frequency scaling.
+               "gpu-addon=1", "sheng-gpu-power=9", "sheng-gpu-metal=1", "sheng-gpu-dcvs=1", "sheng-gpu-owned-coherent=1", "muyu-touch-drv=1"]
+root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 volume = "MUYUESP"
-size_mib = 94
+size_mib = 176
 loader = "firmware"
 native_cpu_owner = true
 panic_screen = true
@@ -854,7 +885,8 @@ panic_screen = true
 [os_overrides."macos-27.3-26C5035r".payload.adt]
 chip_id = "6050"
 ipad_identity = false
-persistent_data = false
+packed_data_ramdisk = true           # the Data seed is a DBRDISK1 file
+persistent_data = true               # writes go to the end of unixnu (data-persist=2)
 tool = "scripts/make-muyu-adt.py"
 owned_memory_size = "0x180000000"
 owned_memory_outside_ranges = 64
@@ -862,7 +894,13 @@ owned_memory_outside_reserved = ["0xc8000000:0x02000000", "0xff800000:0x00380000
 cpu_regs = "0,0x100,0x200,0x300,0x400,0x500,0x600,0x700"
 unique_chip_id = "required"
 
+# Android v0: the muyu ABL ignores the ramdisk of a v4 image and passes init_boot's instead.
+[os_overrides."macos-27.3-26C5035r".bootimg.image]
+header_version = 0
+ramdisk_compression = "uefi-chunks"
+
 [os_overrides."macos-27.3-26C5035r".payload.runtime]
+enabled = false
 target = "macos27"
 build = "26C5035r"
 skip_setup = false

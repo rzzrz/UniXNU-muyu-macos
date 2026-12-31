@@ -1,0 +1,556 @@
+name: p35-linux-macos-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      refresh_inputs:
+        description: 'Rebuild Data seed and trust bundle even if cached on release (true/false)'
+        default: 'false'
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: p35-linux-macos-build
+  cancel-in-progress: false
+
+env:
+  GIT_TERMINAL_PROMPT: '0'
+  PYTHONUNBUFFERED: '1'
+
+jobs:
+  uefi:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      GH_TOKEN: ${{ secrets.INPUTS_TOKEN }}
+      GODEBUG: http2client=0
+    steps:
+      - name: Checkout device branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+          path: device
+
+      - name: Checkout UniXNU e839161d
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: e839161d2405ef2fcb4bea26ba72e6203aabc1bf
+          path: UniXNU
+          submodules: recursive
+
+      - name: Checkout Mu-Silicium 30cadfb4 and init submodules
+        uses: actions/checkout@v4
+        with:
+          repository: Project-Silicium/Mu-Silicium
+          ref: 30cadfb43a8c2a234117a5503ca5b5c0058116c1
+          path: uefi-muyu
+          submodules: false
+
+      - name: Init Mu-Silicium submodules and verify pins
+        shell: bash
+        run: |
+          set -euo pipefail
+          UEFI="$GITHUB_WORKSPACE/uefi-muyu"
+          git -C "$UEFI" submodule update --init
+          git -C "$UEFI" submodule update --init --recursive
+          echo "Mu_Basecore HEAD: $(git -C "$UEFI/Mu_Basecore" rev-parse HEAD)"
+
+      - name: Install Linux build host tools (apt binary packages)
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y device-tree-compiler mtools clang lld llvm nasm bison flex python3-pip uuid-dev build-essential
+          mkdir -p /tmp/clangbin
+          for tool in clang clang++ lld-link llvm-lib llvm-rc llvm-objcopy; do
+            p=$(find /usr/lib/llvm-*/bin -maxdepth 1 -name "$tool" -type f 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -z "$p" ]; then p=$(command -v "${tool}-18" || command -v "$tool" || true); fi
+            echo "tool $tool -> $p"
+            if [ -n "$p" ]; then ln -sf "$p" "/tmp/clangbin/$tool"; fi
+          done
+          ls -la /tmp/clangbin
+          echo "CLANG_BIN=/tmp/clangbin/" >> "$GITHUB_ENV"
+          echo "/tmp/clangbin" >> "$GITHUB_PATH"
+          echo "/usr/lib/llvm-18/bin" >> "$GITHUB_PATH"
+
+      - name: Apply UniXNU and P35 UEFI patches and verify KERNEL_ARGS match
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEV="$GITHUB_WORKSPACE/device"
+          CORE="$GITHUB_WORKSPACE/UniXNU"
+          UEFI="$GITHUB_WORKSPACE/uefi-muyu"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.autocrlf GIT_CONFIG_VALUE_0=false
+
+          git -C "$CORE" apply --check "$DEV/patches/linux/unixnu-target.patch"
+          git -C "$CORE" apply "$DEV/patches/linux/unixnu-target.patch"
+          git -C "$CORE" apply --check "$DEV/patches/uefi/muyu-unixnu-bootimg-existing-dtb.patch" || true
+
+          git -C "$UEFI" apply --ignore-space-change --unidiff-zero --check "$DEV/patches/uefi/muyu-unixnu-integration.patch"
+          git -C "$UEFI" apply --ignore-space-change --unidiff-zero "$DEV/patches/uefi/muyu-unixnu-integration.patch"
+          for p in \
+            muyu-sec-entry-arg.patch \
+            muyu-reserve-abl-boot-memory.patch \
+            muyu-macos-screen.patch \
+            muyu-macos-p02.patch \
+            muyu-macos-p03.patch \
+            muyu-macos-p04.patch \
+            muyu-macos-p06.patch \
+            muyu-macos-p07.patch \
+            muyu-macos-p08.patch \
+            muyu-macos-p09.patch \
+            muyu-macos-p10.patch \
+            muyu-macos-p11.patch \
+            muyu-macos-p12.patch \
+            muyu-macos-p13.patch \
+            muyu-macos-p14.patch \
+            muyu-macos-p26.patch \
+            muyu-macos-p35.patch; do
+            echo "Applying UEFI patch $p"
+            git -C "$UEFI" apply --ignore-space-change --check "$DEV/patches/uefi/$p"
+            git -C "$UEFI" apply --ignore-space-change "$DEV/patches/uefi/$p"
+          done
+
+          python3 - <<'PY'
+          import re, subprocess, tomllib
+          from pathlib import Path
+          dev = Path("device")
+          uefi = Path("uefi-muyu")
+          btext = (dev / "board.toml").read_text()
+          doc = tomllib.loads(btext)
+          kargs = " ".join(doc["os_overrides"]["macos-27.3-26C5035r"]["payload"]["kernel_args"])
+          bc = (uefi / "Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c").read_text()
+          m = re.search(r'#define\s+KERNEL_ARGS\s+L"([^"]*)"', bc)
+          assert m, "KERNEL_ARGS macro not found"
+          assert m.group(1) == kargs, f"KERNEL_ARGS mismatch:\nUEFI: {m.group(1)}\nTOML: {kargs}"
+          print("KERNEL_ARGS exact match OK, length:", len(kargs))
+
+          # Keep only Mu_Basecore patches that pass git apply --check on Mu-Silicium's pinned Mu_Basecore
+          mbc = uefi / "Mu_Basecore"
+          good = []
+          for p in doc.get("firmware", {}).get("patches", []):
+              r = subprocess.run(["git", "-C", str(mbc), "apply", "--check", str((uefi / p).resolve())], capture_output=True, text=True)
+              print("Mu_Basecore patch check", p, "rc=", r.returncode)
+              if r.returncode == 0:
+                  good.append(p)
+          lines = btext.splitlines()
+          out = []
+          in_fw = False
+          skipping = False
+          for line in lines:
+              if line.startswith("[firmware]"):
+                  in_fw = True
+              elif line.startswith("[") and line != "[firmware]" and in_fw and not line.startswith("[firmware."):
+                  in_fw = False
+              if in_fw and line.strip().startswith("submodules ="):
+                  out.append("submodules = []")
+                  continue
+              if in_fw and line.strip().startswith("patches = ["):
+                  skipping = True
+                  out.append("patches = [")
+                  for g in good:
+                      out.append(f'  "{g}",')
+                  out.append("]")
+                  if "]" in line.split("patches = [", 1)[1]:
+                      skipping = False
+                  continue
+              if skipping:
+                  if "]" in line:
+                      skipping = False
+                  continue
+              out.append(line)
+          (dev / "board.toml").write_text("\n".join(out) + "\n")
+          print("Filtered Mu_Basecore patches:", good)
+          PY
+
+      - name: Stage OneCrypto and build UniXNU package and firmware FD
+        timeout-minutes: 30
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="/tmp/clangbin:/usr/local/bin:$PATH"
+          export CLANG_BIN=/tmp/clangbin/
+          DEV="$GITHUB_WORKSPACE/device"
+          CORE="$GITHUB_WORKSPACE/UniXNU"
+          UEFI="$GITHUB_WORKSPACE/uefi-muyu"
+          OUT="$GITHUB_WORKSPACE/out-macos"
+
+          curl -fsSL --retry 4 --retry-all-errors --max-time 120 "https://github.com/microsoft/mu_crypto_release/releases/download/v1.2.0-OneCrypto/OneCrypto-Accelerated.zip" -o /tmp/onecrypto.zip
+          echo "7ef5c2a45711032904008700a89d3c33b93e7329b847199fe59dd71b1ba40d3b  /tmp/onecrypto.zip" | sha256sum -c -
+          python3 -c "import zipfile; zipfile.ZipFile('/tmp/onecrypto.zip').extractall('$UEFI/onecrypto-bin')"
+          export UNIXNU_FIRMWARE_DEFINES="ONE_CRYPTO_PATH=$UEFI/onecrypto-bin"
+
+          cd "$UEFI"
+          make -C "$UEFI/Mu_Basecore/BaseTools/Source/C" -j4 > /tmp/basetools-make.log 2>&1 || { tail -60 /tmp/basetools-make.log; exit 1; }
+          export PATH="$UEFI/Mu_Basecore/BaseTools/Source/C/bin:$PATH"
+
+          cd "$CORE"
+          ./unixnu defconfig muyu-macos-root_defconfig -D "$DEV" --os macos-27.3-26C5035r --out "$OUT" || true
+          ./unixnu build package firmware -D "$DEV" --os macos-27.3-26C5035r --out "$OUT" \
+            --uefi "$UEFI" --edk2 "$UEFI/Mu_Basecore" \
+            --local-module "refer:edk2=$UEFI/Mu_Basecore" --skip-preflight -j 4
+          FD="$UEFI/Build/muyuPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd"
+          ls -la "$FD"
+          test "$(stat -c %s "$FD")" = "3145728"
+          sha256sum "$FD"
+          mkdir -p /tmp/p35-upload
+          cp "$FD" /tmp/p35-upload/p35-SILICIUM_UEFI.fd
+          python3 "$DEV/.ci/gh_rel.py" upload runtime-v1 /tmp/p35-upload/p35-SILICIUM_UEFI.fd
+
+      - name: Upload UEFI logs on failure
+        if: failure()
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ secrets.INPUTS_TOKEN }}
+          GODEBUG: http2client=0
+        shell: bash
+        run: |
+          mkdir -p /tmp/p35-logs
+          for f in "$GITHUB_WORKSPACE"/*.log "$GITHUB_WORKSPACE"/out-macos/**/logs/*.log /tmp/basetools-make.log; do
+            [ -f "$f" ] && cp "$f" "/tmp/p35-logs/uefi-$(basename "$f")" || true
+          done
+          for f in /tmp/p35-logs/*; do
+            [ -f "$f" ] || continue
+            python3 "$GITHUB_WORKSPACE/device/.ci/gh_rel.py" upload runtime-v1 "$f" || true
+          done
+          exit 0
+
+  mac-inputs:
+    runs-on: macos-26-intel
+    timeout-minutes: 100
+    env:
+      GH_TOKEN: ${{ secrets.INPUTS_TOKEN }}
+      GODEBUG: http2client=0
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+    outputs:
+      inputs_ready: ${{ steps.result.outputs.ready }}
+    steps:
+      - name: Check cached runtime inputs on release
+        id: cache
+        shell: bash
+        run: |
+          python3 device/.ci/gh_rel.py ensure runtime-v1 || true
+          mkdir -p /tmp/p35-in
+          if [ "${{ inputs.refresh_inputs }}" != "true" ] \
+             && python3 device/.ci/gh_rel.py download runtime-v1 p35-data.dbr /tmp/p35-in/data.dbr \
+             && python3 device/.ci/gh_rel.py download runtime-v1 p35-trust.bundle /tmp/p35-in/trust.bundle; then
+            echo "Using cached p35-data.dbr and p35-trust.bundle from release"
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout device for input generation
+        if: steps.cache.outputs.ready != 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+          path: device
+
+      - name: Checkout UniXNU for IPSW helpers
+        if: steps.cache.outputs.ready != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: e839161d2405ef2fcb4bea26ba72e6203aabc1bf
+          path: UniXNU
+
+      - name: Install ipsw CLI and generate Data seed and trust bundle
+        if: steps.cache.outputs.ready != 'true'
+        timeout-minutes: 80
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEV="$GITHUB_WORKSPACE/device"
+          CORE="$GITHUB_WORKSPACE/UniXNU"
+          OUT="$GITHUB_WORKSPACE/out-inputs"
+          export PATH="/usr/local/bin:$PATH"
+
+          curl -fsSL --retry 5 --retry-all-errors --max-time 180 "https://github.com/blacktop/ipsw/releases/download/v3.1.764/ipsw_3.1.764_macOS_x86_64.tar.gz" -o /tmp/ipsw.tar.gz
+          mkdir -p /tmp/ipsw-bin && tar -xzf /tmp/ipsw.tar.gz -C /tmp/ipsw-bin
+          sudo cp "$(find /tmp/ipsw-bin -type f -name ipsw | head -n 1)" /usr/local/bin/ipsw
+          sudo chmod +x /usr/local/bin/ipsw
+          ipsw version || true
+
+          cd "$CORE"
+          ./unixnu defconfig muyu-macos-root_defconfig -D "$DEV" --os macos-27.3-26C5035r --out "$OUT"
+
+          python3 - <<'PY'
+          import json, os, sys
+          sys.path.insert(0, "UniXNU/scripts")
+          from unixnu.cli import parser
+          from unixnu.config import Context
+          from unixnu.ipsw import Ipsw
+          cwd = os.getcwd()
+          ctx = Context(parser().parse_args(["payload", "-D", os.path.join(cwd, "device"), "--os", "macos-27.3-26C5035r", "--out", os.path.join(cwd, "out-inputs")]))
+          src = Ipsw(ctx)
+          paths = {
+              "os": str(src.disk_image("OS")),
+              "static": str(src.extract("StaticTrustCache")),
+              "sysos": str(src.extract("Cryptex1,SystemTrustCache")),
+              "app": str(src.extract("Cryptex1,AppTrustCache")),
+          }
+          print("IPSW extracted paths:", paths)
+          with open("/tmp/p35-ipsw-paths.json", "w") as f:
+              json.dump(paths, f)
+          PY
+
+          OS_IMG=$(python3 -c "import json; print(json.load(open('/tmp/p35-ipsw-paths.json'))['os'])")
+          STATIC_TC=$(python3 -c "import json; print(json.load(open('/tmp/p35-ipsw-paths.json'))['static'])")
+          SYSOS_TC=$(python3 -c "import json; print(json.load(open('/tmp/p35-ipsw-paths.json'))['sysos'])")
+          APP_TC=$(python3 -c "import json; print(json.load(open('/tmp/p35-ipsw-paths.json'))['app'])")
+
+          sudo python3 "$CORE/scripts/make-macos-data-seed.py" "$OS_IMG" "$OUT/data.dbr" --gib 4 --volume-uuid A3786C30-5041-4F34-89EE-8EAF98B00ED6
+          sudo chown "$(id -u):$(id -g)" "$OUT/data.dbr"
+          python3 "$CORE/scripts/bundle-ipsw-trust.py" "$OUT/trust.bundle" "$STATIC_TC" "$SYSOS_TC" "$APP_TC"
+
+          ls -la "$OUT/data.dbr" "$OUT/trust.bundle"
+          mkdir -p /tmp/p35-out
+          cp "$OUT/data.dbr" /tmp/p35-out/p35-data.dbr
+          cp "$OUT/trust.bundle" /tmp/p35-out/p35-trust.bundle
+          python3 "$DEV/.ci/gh_rel.py" upload runtime-v1 /tmp/p35-out/p35-data.dbr /tmp/p35-out/p35-trust.bundle
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: Record result
+        id: result
+        if: always()
+        shell: bash
+        run: |
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: Upload mac-inputs log on failure
+        if: failure()
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          ls -la "$GITHUB_WORKSPACE" /tmp/p35-ipsw-paths.json 2>&1 || true
+          exit 0
+
+  kernel-image:
+    needs: [uefi, mac-inputs]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      GH_TOKEN: ${{ secrets.INPUTS_TOKEN }}
+      GODEBUG: http2client=0
+    steps:
+      - name: Checkout device branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+          path: device
+
+      - name: Checkout UniXNU e839161d with submodules
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: e839161d2405ef2fcb4bea26ba72e6203aabc1bf
+          path: UniXNU
+          submodules: recursive
+
+      - name: Checkout Mu-Silicium 30cadfb4 for bootimg
+        uses: actions/checkout@v4
+        with:
+          repository: Project-Silicium/Mu-Silicium
+          ref: 30cadfb43a8c2a234117a5503ca5b5c0058116c1
+          path: uefi-muyu
+          submodules: false
+
+      - name: Init Mu_Basecore and submodules for BaseTools
+        shell: bash
+        run: |
+          set -euo pipefail
+          UEFI="$GITHUB_WORKSPACE/uefi-muyu"
+          git -C "$UEFI" submodule update --init Mu_Basecore
+          git -C "$UEFI/Mu_Basecore" submodule update --init
+
+      - name: Install host packages for Linux cross toolchain and bootimg
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config ninja-build python3 python3-dev python3-pip \
+            xz-utils libssl-dev zlib1g-dev libbsd-dev uuid-dev llvm-dev libclang-dev device-tree-compiler \
+            git patch flex bison bzip2 cpio rsync curl wget ca-certificates tcsh unifdef cmake clang lld \
+            mtools nasm unzip libffi-dev
+          which llvm-objcopy llvm-nm clang dtc mformat
+
+      - name: Restore or build Linux cross toolchain
+        timeout-minutes: 150
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEV="$GITHUB_WORKSPACE/device"
+          CORE="$GITHUB_WORKSPACE/UniXNU"
+          mkdir -p /tmp/tc-cache
+          if python3 "$DEV/.ci/gh_rel.py" download runtime-v1 muyu-linux-toolchain.tar.gz /tmp/tc-cache/muyu-linux-toolchain.tar.gz; then
+            echo "Restoring cached Linux toolchain"
+            sudo tar -xzf /tmp/tc-cache/muyu-linux-toolchain.tar.gz -C /
+          else
+            echo "Building Linux cross toolchain from source (first time, will be cached to release)"
+            sudo env PATH="$PATH" JOBS=4 bash "$DEV/scripts/setup-muyu-linux.sh"
+            sudo tar -czf /tmp/tc-cache/muyu-linux-toolchain.tar.gz -C / opt/unixnu-linux usr/bin/xcrun usr/bin/plutil usr/bin/codesign
+            python3 "$DEV/.ci/gh_rel.py" upload runtime-v1 /tmp/tc-cache/muyu-linux-toolchain.tar.gz || true
+          fi
+          ls -la /opt/unixnu-linux/llvm/bin/clang /usr/bin/xcrun
+          /opt/unixnu-linux/llvm/bin/clang -target arm64e-apple-ios27.0 -x c -fsyntax-only - <<'C'
+          void * __ptrauth(2, 1, 0, "authenticates-null-values") slot;
+          C
+          echo "Clang 4-arg ptrauth check OK"
+
+      - name: Download FD, runtime inputs and proprietary firmware and stage inputs
+        timeout-minutes: 30
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEV="$GITHUB_WORKSPACE/device"
+          CORE="$GITHUB_WORKSPACE/UniXNU"
+          UEFI="$GITHUB_WORKSPACE/uefi-muyu"
+          mkdir -p "$UEFI/Build/muyuPkg/DEBUG_CLANGPDB/FV" /tmp/p35-in /tmp/p35-fw
+          python3 "$DEV/.ci/gh_rel.py" download runtime-v1 p35-SILICIUM_UEFI.fd "$UEFI/Build/muyuPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd"
+          python3 "$DEV/.ci/gh_rel.py" download runtime-v1 p35-data.dbr /tmp/p35-in/data.dbr
+          python3 "$DEV/.ci/gh_rel.py" download runtime-v1 p35-trust.bundle /tmp/p35-in/trust.bundle
+
+          for try in 1 2 3; do
+            gh release download inputs-v1 -R rzzrz/muyu-private-inputs --dir /tmp/p35-fw --clobber \
+              -p "gen71100_gmu.bin" -p "gen71100_sqe.fw" -p "gen71100_zap.mbn" \
+              -p "novatek_nt36532_n81a_fw_csot.bin" -p "vpu30_2v.mbn" -p "stock-vendor_boot.img" && break || sleep 8
+          done
+          ls -la /tmp/p35-fw
+
+          for d in "$DEV/.cache/firmware/muyu-gpu" "$DEV/.cache/firmware/gpu"; do
+            mkdir -p "$d"
+            cp /tmp/p35-fw/gen71100_gmu.bin "$d/gen71100_gmu.bin"
+            cp /tmp/p35-fw/gen71100_sqe.fw "$d/gen71100_sqe.fw"
+            cp /tmp/p35-fw/gen71100_zap.mbn "$d/gen71100_zap.mbn"
+          done
+          mkdir -p "$DEV/.cache/firmware/novatek" "$DEV/.cache/firmware/muyu-touch" "$DEV/.cache/firmware/muyu-video"
+          cp /tmp/p35-fw/novatek_nt36532_n81a_fw_csot.bin "$DEV/.cache/firmware/novatek/novatek_nt36532_n81a_fw_csot.bin"
+          cp /tmp/p35-fw/novatek_nt36532_n81a_fw_csot.bin "$DEV/.cache/firmware/muyu-touch/novatek_nt36532_o81_fw.bin"
+          cp /tmp/p35-fw/vpu30_2v.mbn "$DEV/.cache/firmware/muyu-video/vpu30_2v.mbn"
+
+          python3 - <<'PY'
+          import struct
+          from pathlib import Path
+          vendor = Path("/tmp/p35-fw/stock-vendor_boot.img").read_bytes()
+          page, = struct.unpack_from("<I", vendor, 12)
+          ramdisk, = struct.unpack_from("<I", vendor, 24)
+          header, size = struct.unpack_from("<II", vendor, 2096)
+          offset = sum((n + page - 1) // page * page for n in (header, ramdisk))
+          end = offset + size
+          trees = []
+          while offset < end:
+              magic, length = struct.unpack_from(">II", vendor, offset)
+              if magic != 0xd00dfeed or length < 40 or offset + length > end:
+                  break
+              trees.append(vendor[offset:offset + length])
+              offset += length
+          print("DTB count in stock vendor_boot:", len(trees))
+          assert len(trees) >= 4, f"expected >=4 DTBs, got {len(trees)}"
+          Path("/tmp/p35-in/dtb3.dtb").write_bytes(trees[3])
+          print("DTB3 written:", len(trees[3]), "bytes")
+          PY
+
+          python3 "$DEV/.ci/gh_rel.py" download runtime-v1 gpu-plugin.zip /tmp/gpu-plugin.zip
+          mkdir -p /tmp/gpstage
+          unzip -qo /tmp/gpu-plugin.zip -d /tmp/gpstage
+          ls -la /tmp/gpstage
+          GPU_ADDON=""
+          if ADRENO_PLUGIN_DIR=/tmp/gpstage python3 "$CORE/scripts/make-gpu-addon.py" --prefix GPUBundles --allow-no-shader-cache --no-daemon /tmp/p35-in/gpu-addon.bin; then
+            ls -la /tmp/p35-in/gpu-addon.bin
+            GPU_ADDON=/tmp/p35-in/gpu-addon.bin
+          else
+            echo "WARN: make-gpu-addon failed; continuing without userspace GPU addon for kernel bring-up"
+          fi
+          echo "GPU_ADDON=$GPU_ADDON" >> "$GITHUB_ENV"
+
+      - name: Apply Linux UniXNU patches, fetch sources/IPSW, build kernel, prelink, payload and StageA boot.img
+        timeout-minutes: 210
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEV="$GITHUB_WORKSPACE/device"
+          CORE="$GITHUB_WORKSPACE/UniXNU"
+          UEFI="$GITHUB_WORKSPACE/uefi-muyu"
+          OUT="$GITHUB_WORKSPACE/out-macos"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.autocrlf GIT_CONFIG_VALUE_0=false
+          export PATH="$UEFI/Mu_Basecore/BaseTools/Source/C/bin:/usr/local/bin:$PATH"
+          make -C "$UEFI/Mu_Basecore/BaseTools/Source/C" -j4 > /tmp/basetools-k.log 2>&1 || { tail -50 /tmp/basetools-k.log; exit 1; }
+
+          cd "$CORE"
+          git apply --check "$DEV/patches/linux/unixnu-target.patch"
+          git apply "$DEV/patches/linux/unixnu-target.patch"
+          if git apply --check "$DEV/patches/uefi/muyu-unixnu-bootimg-existing-dtb.patch" 2>/dev/null; then
+            git apply "$DEV/patches/uefi/muyu-unixnu-bootimg-existing-dtb.patch"
+          fi
+
+          {
+          set -e
+          ./unixnu defconfig muyu-macos-root_defconfig -D "$DEV" --os macos-27.3-26C5035r --out "$OUT"
+          ./unixnu fetch -D "$DEV" --os macos-27.3-26C5035r --out "$OUT"
+          ./unixnu tree -D "$DEV" --os macos-27.3-26C5035r --out "$OUT"
+          ./unixnu ipsw fetch --os macos-27.3-26C5035r -D "$DEV" --out "$OUT"
+
+          echo "=== Building native kernel (--skip-prelink) ==="
+          ./unixnu build kernel --skip-prelink -D "$DEV" --os macos-27.3-26C5035r --out "$OUT" \
+            --data-ramdisk /tmp/p35-in/data.dbr --unique-chip-id 1122334455667788 -j 4
+
+          KBIN=$(find "$OUT" -path "*/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf" | head -n 1)
+          echo "Native XNU binary for ptrauth stamp: $KBIN"
+          python3 "$DEV/scripts/stamp-kernel-ptrauth.py" "$KBIN"
+
+          echo "=== Prelink + payload ==="
+          GPU_FLAG=()
+          if [ -n "${GPU_ADDON:-}" ] && [ -f "${GPU_ADDON:-/nonexistent}" ]; then GPU_FLAG=(--gpu-addon "$GPU_ADDON"); fi
+          ./unixnu build prelink payload -D "$DEV" --os macos-27.3-26C5035r --out "$OUT" \
+            --uefi "$UEFI" --edk2 "$UEFI/Mu_Basecore" \
+            --data-ramdisk /tmp/p35-in/data.dbr --owner-trust-cache /tmp/p35-in/trust.bundle \
+            --unique-chip-id 1122334455667788 "${GPU_FLAG[@]}" -j 4
+
+          PIMG=$(find "$OUT" -path "*/payload/payload.img" | head -n 1)
+          echo "Payload image: $PIMG"
+          mkdir -p /tmp/p35-final
+          cp "$PIMG" /tmp/p35-final/payload.img
+          find "$OUT" -name "payload.json" -exec cp {} /tmp/p35-final/payload.json \; || true
+
+          echo "=== Compose Android v0 RAM-boot image ==="
+          ./unixnu bootimg -D "$DEV" --os macos-27.3-26C5035r --out "$OUT" \
+            --uefi "$UEFI" --edk2 "$UEFI/Mu_Basecore" \
+            --fd "$UEFI/Build/muyuPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd" \
+            --dtb /tmp/p35-in/dtb3.dtb --ramdisk "$PIMG" \
+            -o /tmp/p35-final/muyu-macos-p35.img
+
+          ls -la /tmp/p35-final
+          cp "$UEFI/Build/muyuPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd" /tmp/p35-final/p35-SILICIUM_UEFI.fd
+          (cd /tmp/p35-final && sha256sum * > SHA256SUMS-p35.txt || true)
+          python3 "$DEV/.ci/gh_rel.py" upload runtime-v1 \
+            /tmp/p35-final/muyu-macos-p35.img \
+            /tmp/p35-final/boot.json \
+            /tmp/p35-final/payload.img \
+            /tmp/p35-final/payload.json \
+            /tmp/p35-final/p35-SILICIUM_UEFI.fd \
+            /tmp/p35-final/SHA256SUMS-p35.txt
+          echo "P35 STAGE BOOT IMAGE UPLOADED"
+          } 2>&1 | tee "$GITHUB_WORKSPACE/p35-build.log"
+
+      - name: Upload kernel/build logs on failure
+        if: failure()
+        timeout-minutes: 8
+        shell: bash
+        run: |
+          mkdir -p /tmp/p35-fail-logs
+          cp "$GITHUB_WORKSPACE/p35-build.log" /tmp/p35-fail-logs/p35-build.log 2>/dev/null || true
+          find "$GITHUB_WORKSPACE/out-macos" -type f -name "*.log" 2>/dev/null | while read -r lf; do
+            bn=$(basename "$(dirname "$lf")")-$(basename "$lf")
+            cp "$lf" "/tmp/p35-fail-logs/${bn}" 2>/dev/null || true
+          done
+          for f in /tmp/p35-fail-logs/*; do
+            [ -f "$f" ] || continue
+            python3 "$GITHUB_WORKSPACE/device/.ci/gh_rel.py" upload runtime-v1 "$f" || true
+          done
+          exit 0

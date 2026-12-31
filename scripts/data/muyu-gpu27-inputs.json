@@ -418,8 +418,8 @@
   "firmware": {
     "sqe": {
       "name": "gen71100_sqe.fw",
-      "bytes": 66036,
-      "sha256": "b6df660d109504dbea5a266910b037a33d893a11c6de52f524a5fd112008c401"
+      "bytes": 67348,
+      "sha256": "eee95622aa1e487e96de55469a65c5642ce9b8c724f9da768c79fe54df760eff"
     },
     "gmu": {
       "name": "gen71100_gmu.bin",
@@ -429,7 +429,7 @@
     "zap": {
       "name": "gen71100_zap.mbn",
       "bytes": 12088,
-      "sha256": "463ba9b7d2e3f03ac0e6fa6358bf9c886c689b43af14face6a734bf289439fb4"
+      "sha256": "759988036b01b6474802b995c5d0815ff6741d079771e10d17711e3c76e303b3"
     }
   },
   "provenance": {
