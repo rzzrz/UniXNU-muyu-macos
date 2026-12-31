@@ -181,8 +181,41 @@ jobs:
 
           curl -fsSL --retry 4 --retry-all-errors --max-time 120 "https://github.com/microsoft/mu_crypto_release/releases/download/v1.2.0-OneCrypto/OneCrypto-Accelerated.zip" -o /tmp/onecrypto.zip
           echo "7ef5c2a45711032904008700a89d3c33b93e7329b847199fe59dd71b1ba40d3b  /tmp/onecrypto.zip" | sha256sum -c -
-          python3 -c "import zipfile; zipfile.ZipFile('/tmp/onecrypto.zip').extractall('$UEFI/onecrypto-bin')"
-          export UNIXNU_FIRMWARE_DEFINES="ONE_CRYPTO_PATH=$UEFI/onecrypto-bin"
+          python3 - <<'PY'
+          import shutil, zipfile, os
+          from pathlib import Path
+          ws = Path(os.environ['GITHUB_WORKSPACE'])
+          uefi = ws / 'uefi-muyu'
+          mbc = uefi / 'Mu_Basecore'
+          inf = mbc / 'ArmPkg/Library/ArmPsciResetSystemLib/ArmPsciResetSystemLib.inf'
+          t = inf.read_text()
+          if 'LIBRARY_CLASS                  = HwResetSystemLib' not in t:
+              anchor = '  LIBRARY_CLASS                  = ResetSystemLib'
+              t = t.replace(anchor, anchor + chr(10) + '  LIBRARY_CLASS                  = HwResetSystemLib', 1)
+              inf.write_text(t)
+          gw = mbc / 'BaseTools/BinWrappers/PosixLike/GenericShellWrapper'
+          if gw.is_file():
+              gw.write_text(gw.read_text().replace('BASH_SOURCE[-1]', 'BASH_SOURCE[1]'))
+
+          src_root = Path('/tmp/onecrypto-extract')
+          src_root.mkdir(parents=True, exist_ok=True)
+          zipfile.ZipFile('/tmp/onecrypto.zip').extractall(src_root)
+          src = src_root / 'DEBUG/AARCH64'
+          stage = uefi / 'Platforms/Xiaomi/muyuPkg'
+          files = [
+              'OneCryptoBin/OneCryptoBinDxe.efi',
+              'OneCryptoBin/OneCryptoBinDxe.depex',
+              'OneCryptoBin/OneCryptoBinDxe.inf',
+              'OneCryptoLoaders/OneCryptoLoaderDxe.efi',
+              'OneCryptoLoaders/OneCryptoLoaderDxe.depex',
+              'OneCryptoLoaders/OneCryptoLoaderDxe.inf',
+          ]
+          for rel in files:
+              dst = stage / rel
+              dst.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copy2(src / rel, dst)
+          print('Staged 6 OneCrypto files into muyuPkg')
+          PY
 
           cd "$UEFI"
           make -C "$UEFI/Mu_Basecore/BaseTools/Source/C" -j4 > /tmp/basetools-make.log 2>&1 || { tail -60 /tmp/basetools-make.log; exit 1; }
@@ -210,8 +243,10 @@ jobs:
         shell: bash
         run: |
           mkdir -p /tmp/p35-logs
-          for f in "$GITHUB_WORKSPACE"/*.log "$GITHUB_WORKSPACE"/out-macos/**/logs/*.log /tmp/basetools-make.log; do
-            [ -f "$f" ] && cp "$f" "/tmp/p35-logs/uefi-$(basename "$f")" || true
+          cp /tmp/basetools-make.log /tmp/p35-logs/uefi-basetools-make.log 2>/dev/null || true
+          find "$GITHUB_WORKSPACE/out-macos" -type f -name "*.log" 2>/dev/null | while read -r lf; do
+            bn=$(basename "$(dirname "$lf")")-$(basename "$lf")
+            cp "$lf" "/tmp/p35-logs/uefi-${bn}" 2>/dev/null || true
           done
           for f in /tmp/p35-logs/*; do
             [ -f "$f" ] || continue
@@ -229,6 +264,12 @@ jobs:
     outputs:
       inputs_ready: ${{ steps.result.outputs.ready }}
     steps:
+      - name: Checkout device branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+          path: device
+
       - name: Check cached runtime inputs on release
         id: cache
         shell: bash
@@ -243,13 +284,6 @@ jobs:
           else
             echo "ready=false" >> "$GITHUB_OUTPUT"
           fi
-
-      - name: Checkout device for input generation
-        if: steps.cache.outputs.ready != 'true'
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.ref }}
-          path: device
 
       - name: Checkout UniXNU for IPSW helpers
         if: steps.cache.outputs.ready != 'true'
@@ -281,12 +315,12 @@ jobs:
 
           python3 - <<'PY'
           import json, os, sys
-          sys.path.insert(0, "UniXNU/scripts")
+          ws = os.environ["GITHUB_WORKSPACE"]
+          sys.path.insert(0, os.path.join(ws, "UniXNU", "scripts"))
           from unixnu.cli import parser
           from unixnu.config import Context
           from unixnu.ipsw import Ipsw
-          cwd = os.getcwd()
-          ctx = Context(parser().parse_args(["payload", "-D", os.path.join(cwd, "device"), "--os", "macos-27.3-26C5035r", "--out", os.path.join(cwd, "out-inputs")]))
+          ctx = Context(parser().parse_args(["payload", "-D", os.path.join(ws, "device"), "--os", "macos-27.3-26C5035r", "--out", os.path.join(ws, "out-inputs")]))
           src = Ipsw(ctx)
           paths = {
               "os": str(src.disk_image("OS")),
