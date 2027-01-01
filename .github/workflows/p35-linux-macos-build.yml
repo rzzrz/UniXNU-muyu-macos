@@ -285,13 +285,14 @@ jobs:
             echo "ready=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Checkout UniXNU for IPSW helpers
+      - name: Checkout UniXNU for IPSW helpers and Data seed packer
         if: steps.cache.outputs.ready != 'true'
         uses: actions/checkout@v4
         with:
           repository: UniXNU/UniXNU
           ref: e839161d2405ef2fcb4bea26ba72e6203aabc1bf
           path: UniXNU
+          submodules: recursive
 
       - name: Install ipsw CLI and generate Data seed and trust bundle
         if: steps.cache.outputs.ready != 'true'
